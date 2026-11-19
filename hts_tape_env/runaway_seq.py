@@ -197,19 +197,45 @@ def train_runaway_model(
     verbose: bool = True,
 ) -> RunawayTrainResult:
     """Early-stops on val loss; metrics on val_df are attached to the result."""
-    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(seed)
     model_kwargs = dict(model_kwargs or {})
 
     train_ds = RunawayEpisodeDataset(train_df, feature_cols=feature_cols, horizon_s=horizon_s)
     val_ds = RunawayEpisodeDataset(val_df, normalizer=train_ds.normalizer,
                                    feature_cols=feature_cols, horizon_s=horizon_s)
-    train_dl = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
-                          collate_fn=collate_runaway,
-                          generator=torch.Generator().manual_seed(seed))
-    val_dl = DataLoader(val_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_runaway)
+    model = RunawayModel(arch, len(feature_cols), **model_kwargs)
+    model, best_val, stopped_epoch = fit_sequence_model(
+        model, train_ds, val_ds, collate_runaway,
+        lambda out, batch: runaway_loss(out, batch, ttr_weight, prob_weight),
+        epochs=epochs, batch_size=batch_size, lr=lr, patience=patience,
+        min_delta=min_delta, reduce_lr_patience=reduce_lr_patience, seed=seed,
+        device=device, verbose=verbose)
 
-    model = RunawayModel(arch, len(feature_cols), **model_kwargs).to(device)
+    result = RunawayTrainResult(
+        model=model, normalizer=train_ds.normalizer, arch=arch, metrics={},
+        meta={"features": list(feature_cols), "horizon_s": horizon_s,
+              "model_kwargs": model_kwargs, "ttr_offset_s": TTR_OFFSET_S,
+              "v_ref_v": V_REF_V, "best_val_loss": best_val,
+              "stopped_epoch": stopped_epoch},
+    )
+    result.metrics = evaluate_runaway_model(result, val_df)["metrics"]
+    return result
+
+
+def fit_sequence_model(model: nn.Module, train_ds: Dataset, val_ds: Dataset, collate_fn,
+                       loss_fn, *, epochs: int = 200, batch_size: int = 32, lr: float = 1e-3,
+                       patience: int = 20, min_delta: float = 1e-4, reduce_lr_patience: int = 8,
+                       seed: int = 42, device: str | None = None, verbose: bool = True):
+    """AdamW + ReduceLROnPlateau, early stopping on val loss. loss_fn(out, batch)
+    gets model(batch["X"], batch["lengths"]). Returns (best model on CPU in eval
+    mode, best val loss, stopped epoch)."""
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    train_dl = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
+                          collate_fn=collate_fn,
+                          generator=torch.Generator().manual_seed(seed))
+    val_dl = DataLoader(val_ds, batch_size=batch_size, shuffle=False, collate_fn=collate_fn)
+
+    model = model.to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=lr)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         opt, patience=reduce_lr_patience, factor=0.5, min_lr=1e-6)
@@ -220,8 +246,7 @@ def train_runaway_model(
         for batch in dl:
             batch = {k: v.to(device) for k, v in batch.items()}
             with torch.set_grad_enabled(train):
-                loss = runaway_loss(model(batch["X"], batch["lengths"]), batch,
-                                    ttr_weight, prob_weight)
+                loss = loss_fn(model(batch["X"], batch["lengths"]), batch)
             if train:
                 opt.zero_grad()
                 loss.backward()
@@ -252,16 +277,7 @@ def train_runaway_model(
     if best_state is not None:
         model.load_state_dict(best_state)
     model.eval().cpu()
-
-    result = RunawayTrainResult(
-        model=model, normalizer=train_ds.normalizer, arch=arch, metrics={},
-        meta={"features": list(feature_cols), "horizon_s": horizon_s,
-              "model_kwargs": model_kwargs, "ttr_offset_s": TTR_OFFSET_S,
-              "v_ref_v": V_REF_V, "best_val_loss": best_val,
-              "stopped_epoch": stopped_epoch},
-    )
-    result.metrics = evaluate_runaway_model(result, val_df)["metrics"]
-    return result
+    return model, best_val, stopped_epoch
 
 
 def predict_episodes(result: RunawayTrainResult, df: pd.DataFrame) -> list[dict]:

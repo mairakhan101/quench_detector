@@ -1,0 +1,54 @@
+{
+  "args": {
+    "path": "data/sweep.h5",
+    "dt": 0.01,
+    "threshold_k": 90.0,
+    "horizon": 0.5,
+    "archs": [
+      "gru"
+    ],
+    "features": [
+      "voltage_asinh",
+      "T_surface_K"
+    ],
+    "block_width": 0.02,
+    "epochs": 200,
+    "patience": 20,
+    "batch_size": 32,
+    "lr": 0.001,
+    "seed": 3,
+    "out_dir": "models",
+    "tag": "_no_current_s3"
+  },
+  "val": {
+    "n_runaway_episodes": 40,
+    "n_censored_episodes": 120,
+    "n_censored_evaluable": 120,
+    "prob_auroc": 0.9999665348964012,
+    "prob_brier": 0.000983150559477508,
+    "ttr_mae_s_last_1s": 0.022302107885479927,
+    "ttr_median_rel_err": 0.0136033333837986,
+    "censored_bound_violation_rate": 0.0012544566222104847,
+    "detection_rate": 1.0,
+    "median_warning_s": 0.5001770555973053,
+    "p10_warning_s": 0.46863644421100614,
+    "early_alarm_rate": 0.525,
+    "false_alarm_rate": 0.0
+  },
+  "test": {
+    "n_runaway_episodes": 55,
+    "n_censored_episodes": 105,
+    "n_censored_evaluable": 105,
+    "prob_auroc": 0.9998834546790463,
+    "prob_brier": 0.0020307879894971848,
+    "ttr_mae_s_last_1s": 0.027561234310269356,
+    "ttr_median_rel_err": 0.025555521249771118,
+    "censored_bound_violation_rate": 0.1015154497146231,
+    "detection_rate": 1.0,
+    "median_warning_s": 0.48986876010894775,
+    "p10_warning_s": 0.4742515027523041,
+    "early_alarm_rate": 0.3090909090909091,
+    "false_alarm_rate": 0.047619047619047616
+  },
+  "stopped_epoch": 118
+}
