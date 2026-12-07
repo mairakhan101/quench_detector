@@ -87,6 +87,19 @@ def _sinusoidal_pos_encoding(max_len: int, d_model: int) -> torch.Tensor:
     return pe
 
 
+def _positions(pos: torch.Tensor, T: int) -> torch.Tensor:
+    """First T rows of a [1, max_len, d] positional table. A sinusoidal buffer
+    is extended on the fly past max_len (the rows are a fixed function of the
+    index, so this matches a larger table exactly and old checkpoints still
+    load); a learned table can't be, so that raises."""
+    if T <= pos.shape[1]:
+        return pos[:, :T]
+    if isinstance(pos, nn.Parameter):
+        raise ValueError(f"sequence length {T} > learned positional table ({pos.shape[1]}); "
+                         f"rebuild with model_kwargs max_len >= {T}")
+    return _sinusoidal_pos_encoding(T, pos.shape[2]).unsqueeze(0).to(pos)
+
+
 # ── Models ──────────────────────────────────────────────────────────────────
 
 class GRUSurrogate(nn.Module):
@@ -142,7 +155,7 @@ class TransformerSurrogate(nn.Module):
 
     def forward(self, X: torch.Tensor, lengths: torch.Tensor) -> dict:
         B, T, _ = X.shape
-        h = self.in_proj(X) + self.pos[:, :T]
+        h = self.in_proj(X) + _positions(self.pos, T)
         causal_mask = torch.triu(torch.full((T, T), float("-inf"), device=X.device), diagonal=1)
         key_padding_mask = torch.arange(T, device=X.device)[None, :] >= lengths[:, None].to(X.device)
         out = self.encoder(h, mask=causal_mask, src_key_padding_mask=key_padding_mask)
@@ -226,7 +239,7 @@ class SSMSurrogate(nn.Module):
         B, T, _ = X.shape
         h = self.in_proj(X)
         if self.pos is not None:
-            h = h + self.pos[:, :T]
+            h = h + _positions(self.pos, T)
         for block in self.blocks:
             h = block(h, lengths)
         idx = (lengths - 1).clamp(min=0).to(X.device)

@@ -5,6 +5,8 @@ sweep (runs_hold60/sweep.h5) is checked with
 `scripts/train_fem_margin.py --labels-only` when it lands.
 """
 
+import json
+
 import h5py
 import numpy as np
 import pandas as pd
@@ -178,3 +180,104 @@ def test_train_and_evaluate_smoke(loaded):
     assert (m["n_runaway_episodes"], m["n_stable_episodes"], m["n_unresolved_episodes"]) == (2, 3, 1)
     assert np.isfinite(m["margin_mean_miss"]) and np.isfinite(m["breach_auroc"])
     assert set(ev["per_episode"]["outcome"]) == {"runaway", "stable", "unresolved"}
+
+
+# ── Ramp-rate sweep support ─────────────────────────────────────────────────
+
+def _write_ramps(path, rates, ratio=1.2):
+    """Same runaway trace at several ramp rates; current ramps from Ic at r A/s."""
+    with h5py.File(path, "w") as f:
+        for rate in rates:
+            g = f.create_group(f"ramp{rate:g}_r1p2")
+            g.attrs["ratio"] = ratio
+            g.attrs["status"] = "runaway"
+            g.attrs["inputs"] = json.dumps({"ramp_rate": rate, "t0": 77.0})
+            d = g.create_group("diagnostics")
+            tmax = _tmax("runaway:1.5")
+            d["t"] = T
+            d["Tmax"] = tmax
+            d["I0"] = np.minimum(IC + rate * (T - T[0]), ratio * IC)
+            d["V_CL_plus"] = np.zeros_like(T)
+            d["V_CL_minus"] = 1e-4 * (tmax - 77.0)
+            for c in RTD_CHANNELS:
+                d[c] = tmax - 0.5
+    return path
+
+
+def test_loader_reads_ramp_rate(tmp_path, sweep_path):
+    df = load_runaway_sweep(_write_ramps(tmp_path / "r.h5", [40.0, 5.0]), dt_s=DT)
+    eps = df.groupby("episode_id").first()
+    assert list(eps["ramp_rate_A_s"]) == [5.0, 40.0]      # ordered by (ratio, ramp rate)
+    assert load_runaway_sweep(sweep_path, dt_s=DT)["ramp_rate_A_s"].isna().all()
+
+
+def test_loader_skips_runs_without_diagnostics(tmp_path):
+    path = _write_ramps(tmp_path / "r.h5", [5.0, 20.0])
+    with h5py.File(path, "a") as f:
+        g = f.create_group("crashed_r0p878")              # solver died before any output
+        g.attrs["ratio"], g.attrs["status"] = 0.878, "crashed"
+    with pytest.warns(UserWarning, match="crashed_r0p878"):
+        df = load_runaway_sweep(path, dt_s=DT)
+    assert set(df["label"]) == {"ramp5_r1p2", "ramp20_r1p2"}
+
+
+def test_label_with_stored_estimate(tmp_path, loaded):
+    # The ramp sweep has no stable runs, so it can't bracket I* itself...
+    path = _write_ramps(tmp_path / "r.h5", [5.0, 20.0])
+    with pytest.raises(ValueError, match="stable=0"):
+        load_margin_sweep(path, dt_s=DT)
+    # ...but labels with the training sweep's estimate, round-tripped as in a checkpoint.
+    est = IStarEstimate.from_dict(loaded[2].to_dict())
+    df, runs, est2 = load_margin_sweep(path, dt_s=DT, est=est)
+    assert est2 is est and set(runs["outcome"]) == {"runaway"}
+    ref = add_margin_labels(load_runaway_sweep(path, dt_s=DT), est)
+    np.testing.assert_allclose(df["margin_hi"], ref["margin_hi"])
+    with pytest.raises(ValueError, match="either bracket or est"):
+        load_margin_sweep(path, dt_s=DT, est=est, bracket=(1.0, 1.2))
+
+
+def test_evaluate_reports_alarm_current_and_ramp(tmp_path, loaded):
+    df_train = add_model_features(loaded[0])
+    result = train_margin_model(df_train, df_train, arch="gru", epochs=1, patience=0,
+                                verbose=False, model_kwargs={"hidden": 8})
+    df, _, _ = load_margin_sweep(_write_ramps(tmp_path / "r.h5", [5.0, 40.0]), dt_s=DT, est=loaded[2])
+    pe = evaluate_margin_model(result, add_model_features(df))["per_episode"]
+    assert sorted(pe["ramp_rate_A_s"]) == [5.0, 40.0]
+    assert {"alarm_I_A", "outside_frac"} <= set(pe.columns)
+    fired = pe["t_alarm_s"].notna()
+    assert (pe.loc[fired, "alarm_I_A"] >= IC - 1e-3).all()   # alarm current is a raw current in A
+    assert pe["outside_frac"].between(0, 1).all()
+
+
+# ── Random-start cropping ───────────────────────────────────────────────────
+
+def test_crop_off_by_default_returns_full_episode(loaded):
+    from hts_tape_env.margin_seq import MarginEpisodeDataset
+    ds = MarginEpisodeDataset(add_model_features(loaded[0]))
+    assert all(ds[i] is ds.episodes[i] for i in range(len(ds)))
+
+
+def test_crop_takes_a_suffix_and_keeps_min_length(loaded):
+    from hts_tape_env.margin_seq import _STEP_ARRAYS, MarginEpisodeDataset
+    df = add_model_features(loaded[0])
+    ds = MarginEpisodeDataset(df, crop_prob=1.0, crop_max_s=5.0, crop_min_len_s=1.0, seed=3)
+    min_steps = int(np.ceil(1.0 / DT))
+    for i, full in enumerate(ds.episodes):
+        e = ds[i]
+        n, m = len(full["t_s"]), len(e["t_s"])
+        k = n - m
+        assert 1 <= k <= round(5.0 / DT) and m >= min_steps      # cropped, within limits
+        for key in _STEP_ARRAYS:                                  # aligned suffix of every array
+            np.testing.assert_array_equal(e[key], full[key][k:])
+        assert e["episode_id"] == full["episode_id"]
+    # Same seed, same crops.
+    a = MarginEpisodeDataset(df, crop_prob=1.0, seed=7)
+    b = MarginEpisodeDataset(df, crop_prob=1.0, seed=7)
+    assert [len(a[i]["t_s"]) for i in range(len(a))] == [len(b[i]["t_s"]) for i in range(len(b))]
+
+
+def test_train_with_crop_records_meta(loaded):
+    df = add_model_features(loaded[0])
+    result = train_margin_model(df, df, arch="gru", epochs=1, patience=0, verbose=False,
+                                crop_prob=0.5, crop_max_s=3.0, model_kwargs={"hidden": 8})
+    assert (result.meta["crop_prob"], result.meta["crop_max_s"]) == (0.5, 3.0)

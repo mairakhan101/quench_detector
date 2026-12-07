@@ -90,6 +90,31 @@ class TestSSMSinusoidal:
         assert out["istar_log"].shape == (2,)
 
 
+class TestLongerThanMaxLen:
+    """Episodes longer than max_len (sweep_rampdata.h5: ~1351 steps vs 1024)."""
+
+    @pytest.mark.parametrize("arch,kw", [
+        ("transformer", dict(d_model=32, n_heads=2, n_layers=1)),
+        ("ssm", dict(hidden=32, n_layers=1, d_state=16)),
+    ])
+    def test_sinusoidal_extends(self, arch, kw):
+        torch.manual_seed(0)
+        short = build_model(arch, n_features=4, max_len=16, pos_emb="sinusoidal", **kw).eval()
+        full = build_model(arch, n_features=4, max_len=40, pos_emb="sinusoidal", **kw).eval()
+        # same weights, but `full` keeps its own 40-row table
+        full.load_state_dict({k: v for k, v in short.state_dict().items() if k != "pos"}, strict=False)
+        X, lengths = torch.randn(2, 40, 4), torch.tensor([40, 25])
+        with torch.no_grad():
+            a, b = short(X, lengths), full(X, lengths)
+        torch.testing.assert_close(a["margin"], b["margin"])
+
+    def test_learned_raises(self):
+        model = TransformerSurrogate(n_features=4, d_model=32, n_heads=2, n_layers=1,
+                                     max_len=16, pos_emb="learned")
+        with pytest.raises(ValueError, match="max_len >= 40"):
+            model(torch.randn(1, 40, 4), torch.tensor([40]))
+
+
 class TestBuildModelPassthrough:
     def test_transformer_pos_emb(self):
         model = build_model("transformer", n_features=4, d_model=32, n_heads=2,
