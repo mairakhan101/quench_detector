@@ -25,10 +25,18 @@ Physics / labeling assumptions:
   sees. Tmax (the hottest point in the mesh, up to ~13 K above the RTDs
   during runaway) only defines the label and is kept as Tmax_K.
 - voltage_V is the whole-tape voltage V_CL_minus - V_CL_plus, as in fem_data.py.
+- ramp_rate_A_s comes from the run's status.json `inputs` (HDF5 attr, JSON
+  string, written by run_transient.py since the I* sweep); NaN for older
+  sweeps that don't record it. Runs are identified by label, so the same
+  ratio at several ramp rates loads as separate episodes.
+- Runs with no diagnostics group (solver crashed before writing any) are
+  skipped with a warning; there is nothing to label.
 """
 
 from __future__ import annotations
 
+import json
+import warnings
 from pathlib import Path
 
 import h5py
@@ -78,13 +86,24 @@ def _resample_run(diagnostics, dt_s: float, threshold_K: float) -> dict:
     )
 
 
+def ramp_rate_of(group) -> float:
+    """Ramp rate [A/s] from the run's exported status.json inputs, NaN if absent."""
+    raw = group.attrs.get("inputs", "")
+    if isinstance(raw, bytes):
+        raw = raw.decode()
+    if not raw:
+        return np.nan
+    return float(json.loads(raw).get("ramp_rate", np.nan))
+
+
 def load_runaway_sweep(path: str | Path = DEFAULT_PATH, dt_s: float = DT_S,
                        threshold_K: float = T_RUNAWAY_K) -> pd.DataFrame:
     """
     Long-format table, one row per (episode, uniform grid step):
 
-        episode_id, label, ratio, status   run identity (ascending ratio);
-                                           status is the solver's own label
+        episode_id, label, ratio, status   run identity (ascending ratio, then
+                                           ramp rate); status is the solver's own label
+        ramp_rate_A_s                      from status.json inputs, NaN if absent
         step, t_s                          grid index / time since run start [s]
         I_A, voltage_V, T_surface_K        model input channels (FEATURES)
         Tmax_K                             hottest mesh point [K], label source only
@@ -95,7 +114,13 @@ def load_runaway_sweep(path: str | Path = DEFAULT_PATH, dt_s: float = DT_S,
     """
     frames = []
     with h5py.File(path, "r") as f:
-        labels = sorted(f.keys(), key=lambda k: float(f[k].attrs["ratio"]))
+        empty = sorted(k for k in f.keys() if "diagnostics" not in f[k])
+        if empty:
+            warnings.warn(f"{path}: skipping {len(empty)} run(s) with no diagnostics: "
+                          + ", ".join(f"{k} ({f[k].attrs.get('status', '?')})" for k in empty))
+        ramps = {k: ramp_rate_of(f[k]) for k in f.keys() if k not in empty}
+        labels = sorted(ramps, key=lambda k: (float(f[k].attrs["ratio"]),
+                                                 np.nan_to_num(ramps[k]), k))
         for episode_id, label in enumerate(labels):
             g = f[label]
             r = _resample_run(g["diagnostics"], dt_s, threshold_K)
@@ -103,6 +128,7 @@ def load_runaway_sweep(path: str | Path = DEFAULT_PATH, dt_s: float = DT_S,
                 episode_id=episode_id,
                 label=label,
                 ratio=float(g.attrs["ratio"]),
+                ramp_rate_A_s=ramps[label],
                 status=str(g.attrs["status"]),
                 step=np.arange(len(r["t_s"])),
                 **r,

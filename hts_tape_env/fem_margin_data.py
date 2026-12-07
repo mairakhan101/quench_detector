@@ -89,6 +89,11 @@ class IStarEstimate:
     n_unresolved_outside: int  # unresolved runs outside the bracket
     overridden: bool = False
 
+    @classmethod
+    def from_dict(cls, d: dict) -> "IStarEstimate":
+        """Inverse of to_dict, e.g. from a checkpoint's meta["istar"]."""
+        return cls(**d)
+
     @property
     def istar_lo_A(self) -> float:
         return self.ratio_lo * self.ic_A
@@ -208,12 +213,18 @@ def load_margin_sweep(path: str | Path = HOLD_PATH, dt_s: float = HOLD_DT_S,
                       threshold_K: float = T_RUNAWAY_K,
                       settle_window_s: float = SETTLE_WINDOW_S,
                       settle_eps_K_s: float = SETTLE_EPS_K_S,
-                      bracket: tuple[float, float] | None = None):
+                      bracket: tuple[float, float] | None = None,
+                      est: IStarEstimate | None = None):
     """Returns (df, runs, est): the load_runaway_sweep long table with margin
     labels and each episode's outcome; the per-run classification; the I*
-    estimate."""
+    estimate. Pass est (e.g. IStarEstimate.from_dict(meta["istar"])) to label
+    a sweep that can't bracket I* itself -- the ramp-rate sweep has no stable
+    runs -- with the I*, Ic and T*_lb of the sweep the model was trained on."""
     df = load_runaway_sweep(path, dt_s=dt_s, threshold_K=threshold_K)
     runs = classify_runs(df, settle_window_s, settle_eps_K_s)
-    est = estimate_istar(runs, bracket=bracket)
+    if est is None:
+        est = estimate_istar(runs, bracket=bracket)
+    elif bracket is not None:
+        raise ValueError("pass either bracket or est, not both")
     df = add_margin_labels(df, est).merge(runs[["episode_id", "outcome"]], on="episode_id")
     return df, runs, est
