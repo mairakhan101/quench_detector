@@ -14,6 +14,7 @@ Usage
     python scripts/train_fem_margin.py --labels-only
     python scripts/train_fem_margin.py --archs gru --epochs 50
     python scripts/train_fem_margin.py --features voltage_asinh T_surface_K --tag _no_current
+    python scripts/train_fem_margin.py --archs gru --crop-prob 0.5 --tag _crop
 """
 
 import _bootstrap  # noqa: F401  (first import: caps BLAS threads, fixes sys.path)
@@ -60,6 +61,10 @@ def main():
     ap.add_argument("--batch-size", type=int, default=32)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--crop-prob", type=float, default=0.0,
+                    help="probability a training episode starts at a random later step")
+    ap.add_argument("--crop-max-s", type=float, default=10.0,
+                    help="latest crop start [s] into the episode")
     ap.add_argument("--out-dir", default="models")
     ap.add_argument("--tag", default="", help="suffix for output filenames")
     args = ap.parse_args()
@@ -105,7 +110,8 @@ def main():
         result = train_margin_model(
             splits["train"], splits["val"], arch=arch, feature_cols=args.features,
             epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
-            patience=args.patience, seed=args.seed)
+            patience=args.patience, seed=args.seed, crop_prob=args.crop_prob,
+            crop_max_s=args.crop_max_s)
         test = evaluate_margin_model(result, splits["test"])
         result.meta.update(dt_s=args.dt, threshold_K=args.threshold_k, data_path=args.path,
                            block_width=args.block_width, istar=est.to_dict())
